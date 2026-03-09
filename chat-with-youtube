@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""
+chat-with-youtube — standalone CLI
+Transcribe a YouTube video, extract screenshots at regular intervals,
+then chat with the content (transcript + images) via Claude.
+
+Dependencies: yt-dlp, ffmpeg, claude (CLI)
+"""
+
+import sys
+import os
+import re
+import json
+import subprocess
+import argparse
+import textwrap
+from pathlib import Path
+from datetime import datetime
+
+# ── config ────────────────────────────────────────────────────────────────────
+
+MEDIA_DIR    = Path.home() / "am" / "media" / "youtube"
+CLAUDE_BIN   = Path.home() / ".local" / "bin" / "claude"
+YTDLP_BIN    = "yt-dlp"
+FFMPEG_BIN   = "ffmpeg"
+IMG_WIDTH    = 1280   # screenshot width in px
+IMG_QUALITY  = 3      # ffmpeg JPEG q:v (1=best, 5=very good)
+INTERVAL_SEC = 30     # default screenshot interval in seconds
+MIN_INTERVAL = 5      # never closer than 5s apart
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def die(msg):
+    print(f"ERROR: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+def info(msg):
+    print(f"[cwy] {msg}", flush=True)
+
+def run(cmd, **kwargs):
+    return subprocess.run(cmd, **kwargs)
+
+def check_deps():
+    for dep in [YTDLP_BIN, FFMPEG_BIN]:
+        if not subprocess.run(["which", dep], capture_output=True).returncode == 0:
+            die(f"{dep} not found. Install with: brew install {dep}")
+    if not CLAUDE_BIN.exists():
+        die(f"claude CLI not found at {CLAUDE_BIN}")
+
+# ── video id + metadata ───────────────────────────────────────────────────────
+
+def get_video_id(url):
+    m = re.search(r'[?&]v=([A-Za-z0-9_-]{11})', url) or re.search(r'youtu\.be/([A-Za-z0-9_-]{11})', url)
+    if m:
+        return m.group(1)
+    out = subprocess.check_output([YTDLP_BIN, "--get-id", url], text=True).strip()
+    if len(out) != 11:
+        die(f"Cannot extract video ID from: {url}")
+    return out
+
+def get_video_title(url):
+    try:
+        return subprocess.check_output([YTDLP_BIN, "--get-title", url], text=True).strip().split("\n")[0]
+    except Exception:
+        return "Unknown Title"
+
+# ── subtitles ─────────────────────────────────────────────────────────────────
+
+def download_subtitles(url, subs_dir):
+    subs_dir.mkdir(parents=True, exist_ok=True)
+
+    def attempt(extra_args):
+        run([YTDLP_BIN,
+             "--skip-download", "--write-subs", "--write-auto-subs",
+             "--sub-format", "vtt/srt/best",
+             "--output", str(subs_dir / "%(title)s.%(ext)s"),
+             *extra_args, url],
+            capture_output=True)
+
+    attempt(["--sub-langs", "en.*,en-US,en-GB,en"])
+    found = _find_subtitle(subs_dir)
+    if not found:
+        attempt([])
+        found = _find_subtitle(subs_dir)
+    if not found:
+        die("No subtitles available for this video.")
+    return found
+
+def _find_subtitle(d):
+    for f in d.iterdir():
+        if f.suffix in (".vtt", ".srt"):
+            return f
+    return None
+
+# ── VTT/SRT parsing ───────────────────────────────────────────────────────────
+
+def _strip_tags(text):
+    text = re.sub(r'<\d{2}:\d{2}:\d{2}\.\d+>', '', text)
+    text = re.sub(r'<[^>]+>', '', text)
+    text = text.replace('&amp;','&').replace('&lt;','<').replace('&gt;','>').replace('&nbsp;',' ').replace('&#39;',"'")
+    return text.strip()
+
+def _time_to_sec(t):
+    parts = t.split(':')
+    if len(parts) == 3: return int(parts[0])*3600 + int(parts[1])*60 + float(parts[2])
+    if len(parts) == 2: return int(parts[0])*60 + float(parts[1])
+    return float(parts[0])
+
+def _sec_to_hhmmss(s):
+    s = int(s)
+    return f"{s//3600:02d}:{(s%3600)//60:02d}:{s%60:02d}"
+
+def parse_subtitles(path):
+    """Returns list of {seconds, timestamp, text}"""
+    text = path.read_text(encoding='utf-8', errors='replace')
+    blocks = re.split(r'\n\n+', text.strip())
+    results = []
+    seen = []
+
+    for block in blocks:
+        lines = [l.strip() for l in block.strip().splitlines() if l.strip()]
+        if not lines: continue
+        ts_idx = next((i for i,l in enumerate(lines) if '-->' in l), -1)
+        if ts_idx == -1: continue
+        ts_line = lines[ts_idx]
+        m = re.match(r'([\d:.]+)\s+-->', ts_line)
+        if not m: continue
+        raw = m.group(1).split('.')[0]  # drop ms
+        parts = raw.split(':')
+        if len(parts) == 3: sec = int(parts[0])*3600 + int(parts[1])*60 + int(parts[2])
+        elif len(parts) == 2: sec = int(parts[0])*60 + int(parts[1])
+        else: sec = int(parts[0])
+
+        body = ' '.join(_strip_tags(l) for l in lines[ts_idx+1:]).strip()
+        body = re.sub(r'\s+', ' ', body)
+        if not body or body in seen[-5:]: continue
+        seen.append(body)
+        results.append({'seconds': sec, 'timestamp': _sec_to_hhmmss(sec), 'text': body})
+
+    return results
+
+def transcript_to_markdown(lines, title, url):
+    parts = [f"# {title}", "", f"**Source:** {url}", f"**Lines:** {len(lines)}", "", "---", ""]
+    prev_min = -1
+    for l in lines:
+        m = l['seconds'] // 60
+        if m != prev_min:
+            if prev_min >= 0: parts.append("")
+            mm = f"{m:02d}:{int(l['seconds'])%60:02d}"
+            parts.append(f"### [{mm}]")
+            prev_min = m
+        ts = l['timestamp'][3:]  # drop HH: when 0
+        parts.append(f"`[{ts}]` {l['text']}  ")
+    parts += ["", "---", "*via yt-dlp auto-captions*"]
+    return '\n'.join(parts)
+
+# ── video download ────────────────────────────────────────────────────────────
+
+def download_video(url, video_dir):
+    video_dir.mkdir(parents=True, exist_ok=True)
+    run([YTDLP_BIN,
+         "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]",
+         "--merge-output-format", "mp4",
+         "--output", str(video_dir / "video.%(ext)s"),
+         url])
+    files = [f for f in video_dir.iterdir() if f.suffix in ('.mp4', '.mkv', '.webm')]
+    if not files: die(f"Video download failed — no file in {video_dir}")
+    return files[0]
+
+# ── screenshot extraction ─────────────────────────────────────────────────────
+
+def extract_screenshot(video_file, seconds, output_path, width=IMG_WIDTH, quality=IMG_QUALITY):
+    r = run([FFMPEG_BIN,
+             "-ss", str(seconds), "-i", str(video_file),
+             "-vframes", "1", "-q:v", str(quality),
+             "-vf", f"scale={width}:-2",
+             "-y", str(output_path)],
+            capture_output=True)
+    return r.returncode == 0
+
+def extract_interval_screenshots(video_file, duration_seconds, screenshots_dir,
+                                  interval=INTERVAL_SEC, width=IMG_WIDTH, quality=IMG_QUALITY):
+    """Take one screenshot every `interval` seconds across the full video."""
+    screenshots_dir.mkdir(parents=True, exist_ok=True)
+    interval = max(MIN_INTERVAL, interval)
+
+    timestamps = list(range(0, int(duration_seconds), interval))
+    if not timestamps: timestamps = [0]
+
+    results = []
+    for i, sec in enumerate(timestamps, 1):
+        mm = sec // 60
+        ss = sec % 60
+        filename = f"{i:04d}_{mm:02d}m{ss:02d}s.jpg"
+        out_path = screenshots_dir / filename
+        ok = extract_screenshot(video_file, sec, out_path, width, quality)
+        size_kb = out_path.stat().st_size // 1024 if ok and out_path.exists() else 0
+        status = f"ok ({size_kb}KB)" if ok else "FAILED"
+        info(f"  [{i:03d}/{len(timestamps)}] {filename} — {status}")
+        if ok:
+            results.append({'seconds': sec, 'filename': filename, 'path': str(out_path)})
+
+    return results
+
+# ── manifest ──────────────────────────────────────────────────────────────────
+
+def build_manifest(out_dir, title, url, transcript_lines, screenshots):
+    """
+    Build manifest.json — agent-friendly structure linking transcript segments
+    to the nearest screenshot. Agents can load this to understand the video.
+    """
+    # Build a map: each screenshot covers a time window
+    segments = []
+    for i, shot in enumerate(screenshots):
+        start_sec = shot['seconds']
+        end_sec = screenshots[i+1]['seconds'] if i+1 < len(screenshots) else start_sec + 999
+
+        # Collect transcript lines in this window
+        lines_in_window = [
+            {'seconds': l['seconds'], 'timestamp': l['timestamp'], 'text': l['text']}
+            for l in transcript_lines
+            if start_sec <= l['seconds'] < end_sec
+        ]
+
+        segments.append({
+            'index': i + 1,
+            'seconds': start_sec,
+            'timestamp': _sec_to_hhmmss(start_sec),
+            'screenshot': shot['filename'],
+            'screenshot_path': shot['path'],
+            'transcript': lines_in_window,
+        })
+
+    manifest = {
+        'title': title,
+        'url': url,
+        'generated': datetime.now().isoformat(timespec='seconds'),
+        'output_dir': str(out_dir),
+        'screenshot_count': len(screenshots),
+        'transcript_lines': len(transcript_lines),
+        'segments': segments,
+    }
+    manifest_path = out_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    return manifest_path
+
+# ── commands ──────────────────────────────────────────────────────────────────
+
+def cmd_transcribe(args):
+    """Fast: subtitles only, no video download."""
+    check_deps()
+    url = args.url
+    video_id = get_video_id(url)
+    out_dir = Path(args.out) if args.out else MEDIA_DIR / video_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    info(f"Video ID: {video_id}")
+    info("Downloading subtitles...")
+    sub_file = download_subtitles(url, out_dir / "subtitles")
+
+    info("Parsing transcript...")
+    lines = parse_subtitles(sub_file)
+    info(f"{len(lines)} lines parsed")
+
+    title = get_video_title(url)
+    (out_dir / "transcript.md").write_text(transcript_to_markdown(lines, title, url))
+    (out_dir / "transcript.txt").write_text('\n'.join(f"{l['timestamp']}\t{l['text']}" for l in lines))
+    info(f"Done → {out_dir}/transcript.md")
+
+def cmd_process(args):
+    """Full pipeline: transcript + screenshots at regular intervals + manifest."""
+    check_deps()
+    url = args.url
+    video_id = get_video_id(url)
+    out_dir = Path(args.out) if args.out else MEDIA_DIR / video_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    interval = max(MIN_INTERVAL, args.interval)
+
+    info(f"Video ID: {video_id}")
+    info(f"Output:   {out_dir}")
+    info(f"Interval: {interval}s")
+
+    # Step 1: subtitles + transcript
+    info("Downloading subtitles...")
+    sub_file = download_subtitles(url, out_dir / "subtitles")
+    info("Parsing transcript...")
+    lines = parse_subtitles(sub_file)
+    duration = lines[-1]['seconds'] if lines else 0
+    info(f"{len(lines)} transcript lines, duration ~{duration//60}m{duration%60}s")
+    info(f"Expected screenshots: ~{max(1, duration // interval)}")
+
+    title = get_video_title(url)
+    (out_dir / "transcript.md").write_text(transcript_to_markdown(lines, title, url))
+    (out_dir / "transcript.txt").write_text('\n'.join(f"{l['timestamp']}\t{l['text']}" for l in lines))
+    info("Transcript saved.")
+
+    # Step 2: download video
+    info("Downloading video (up to 1080p)...")
+    video_file = download_video(url, out_dir / "video")
+    info(f"Video: {video_file}")
+
+    # Step 3: screenshots
+    info(f"Extracting screenshots every {interval}s...")
+    screenshots = extract_interval_screenshots(
+        video_file, duration, out_dir / "screenshots", interval, args.width, args.quality)
+    info(f"{len(screenshots)} screenshots saved.")
+
+    # Step 4: manifest
+    manifest_path = build_manifest(out_dir, title, url, lines, screenshots)
+    info(f"Manifest: {manifest_path}")
+
+    info("\nDone!")
+    info(f"  transcript.md  → {out_dir}/transcript.md")
+    info(f"  manifest.json  → {manifest_path}")
+    info(f"  screenshots/   → {out_dir}/screenshots/ ({len(screenshots)} files)")
+
+def cmd_manifest(args):
+    """Print or rebuild manifest.json for an already-processed video dir."""
+    out_dir = Path(args.dir).expanduser()
+    if not out_dir.exists():
+        die(f"Directory not found: {out_dir}")
+
+    transcript_file = out_dir / "transcript.txt"
+    if not transcript_file.exists():
+        die("No transcript.txt found — run 'process' first.")
+
+    lines = []
+    for line in transcript_file.read_text().splitlines():
+        parts = line.split('\t', 1)
+        if len(parts) == 2:
+            ts, text = parts
+            parts_ts = ts.split(':')
+            sec = int(parts_ts[0])*3600 + int(parts_ts[1])*60 + int(parts_ts[2]) if len(parts_ts)==3 else int(parts_ts[0])*60+int(parts_ts[1])
+            lines.append({'seconds': sec, 'timestamp': ts, 'text': text})
+
+    screenshots = sorted([
+        {'seconds': int(f.stem.split('_')[1][:2])*60 + int(f.stem.split('_')[1][3:5]),
+         'filename': f.name, 'path': str(f)}
+        for f in (out_dir / "screenshots").iterdir()
+        if f.suffix == '.jpg'
+    ], key=lambda x: x['seconds'])
+
+    title = out_dir.name
+    url = ""
+    md = out_dir / "transcript.md"
+    if md.exists():
+        for line in md.read_text().splitlines():
+            m = re.search(r'\*\*Source:\*\* (.+)', line)
+            if m: url = m.group(1).strip(); break
+
+    manifest_path = build_manifest(out_dir, title, url, lines, screenshots)
+    print(manifest_path)
+
+def cmd_chat(args):
+    """
+    Interactive Claude chat with video context (transcript + screenshots).
+    Builds a system prompt containing the full transcript and references to
+    all screenshot files, then launches an interactive claude session.
+
+    For agents: pass --agent to get a one-shot response instead of interactive.
+    """
+    check_deps()
+
+    # Resolve video dir — either a URL (process first) or an existing dir
+    if args.source.startswith("http"):
+        # Process first if not already done
+        video_id = get_video_id(args.source)
+        out_dir = MEDIA_DIR / video_id
+        if not (out_dir / "manifest.json").exists():
+            info("Video not yet processed. Running process first...")
+            process_args = argparse.Namespace(
+                url=args.source, out=None,
+                interval=getattr(args, 'interval', INTERVAL_SEC),
+                width=IMG_WIDTH, quality=IMG_QUALITY)
+            cmd_process(process_args)
+    else:
+        out_dir = Path(args.source).expanduser()
+
+    manifest_path = out_dir / "manifest.json"
+    if not manifest_path.exists():
+        die(f"No manifest.json in {out_dir} — run 'process' first.")
+
+    manifest = json.loads(manifest_path.read_text())
+    title = manifest['title']
+    url = manifest['url']
+    segments = manifest['segments']
+
+    # Build context prompt
+    transcript_text = (out_dir / "transcript.txt").read_text() if (out_dir / "transcript.txt").exists() else ""
+
+    context = textwrap.dedent(f"""
+    You have full access to a YouTube video:
+
+    Title: {title}
+    URL: {url}
+    Duration: {len(segments)} segments, {manifest['screenshot_count']} screenshots
+
+    == TRANSCRIPT ==
+    {transcript_text[:40000]}
+
+    == SCREENSHOTS ==
+    There are {manifest['screenshot_count']} screenshots at regular intervals.
+    Files are at: {out_dir}/screenshots/
+    Each screenshot file is named: NNNN_MMmSSs.jpg
+
+    When answering questions, reference specific timestamps and cite the screenshot
+    filenames when relevant. You can read any screenshot file directly.
+    """).strip()
+
+    if getattr(args, 'agent', False):
+        # Non-interactive: one-shot with a question from stdin or --question
+        question = getattr(args, 'question', None) or sys.stdin.read().strip()
+        prompt = f"{context}\n\n---\n\nQuestion: {question}"
+        env = {**os.environ, "CLAUDECODE": ""}
+        result = subprocess.run([str(CLAUDE_BIN), "-p", prompt], env=env, text=True, capture_output=False)
+        sys.exit(result.returncode)
+    else:
+        # Interactive: write context to a temp file and launch claude with it
+        context_file = out_dir / ".chat-context.md"
+        context_file.write_text(context)
+        info(f"Launching Claude chat session for: {title}")
+        info(f"Context: {manifest['screenshot_count']} screenshots, {manifest['transcript_lines']} transcript lines")
+        info("Type your questions. Claude has the full transcript + screenshot paths in context.")
+        env = {**os.environ, "CLAUDECODE": ""}
+        os.execve(str(CLAUDE_BIN), [str(CLAUDE_BIN), "--context", str(context_file)], env)
+
+# ── main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="chat-with-youtube",
+        description="Transcribe YouTube videos, extract screenshots, chat with the content via Claude.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # transcribe
+    p_tr = sub.add_parser("transcribe", help="Download transcript only (fast)")
+    p_tr.add_argument("url")
+    p_tr.add_argument("--out", help="Output directory")
+
+    # process
+    p_pr = sub.add_parser("process", help="Full pipeline: transcript + screenshots at regular intervals")
+    p_pr.add_argument("url")
+    p_pr.add_argument("--out", help="Output directory")
+    p_pr.add_argument("--interval", type=int, default=INTERVAL_SEC,
+                      help=f"Seconds between screenshots (default: {INTERVAL_SEC}, min: {MIN_INTERVAL})")
+    p_pr.add_argument("--width", type=int, default=IMG_WIDTH, help=f"Screenshot width px (default: {IMG_WIDTH})")
+    p_pr.add_argument("--quality", type=int, default=IMG_QUALITY, help=f"JPEG quality 1-31 (default: {IMG_QUALITY})")
+
+    # manifest
+    p_mn = sub.add_parser("manifest", help="Print/rebuild manifest.json for an existing video dir")
+    p_mn.add_argument("dir")
+
+    # chat
+    p_ch = sub.add_parser("chat", help="Interactive Claude chat with full video context")
+    p_ch.add_argument("source", help="YouTube URL or path to processed video dir")
+    p_ch.add_argument("--interval", type=int, default=INTERVAL_SEC,
+                      help=f"Screenshot interval if processing (default: {INTERVAL_SEC}s)")
+    p_ch.add_argument("--agent", action="store_true", help="Non-interactive agent mode (pipe question via stdin)")
+    p_ch.add_argument("--question", help="Question for agent mode")
+
+    args = parser.parse_args()
+    {
+        "transcribe": cmd_transcribe,
+        "process":    cmd_process,
+        "manifest":   cmd_manifest,
+        "chat":       cmd_chat,
+    }[args.command](args)
+
+if __name__ == "__main__":
+    main()
